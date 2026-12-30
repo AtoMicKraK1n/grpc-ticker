@@ -12,13 +12,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response = client.watch(request).await?;
     let mut stream = response.into_inner();
 
-    let mut count = 0;
+    // Slow consumer: one read every 2s.
     while let Some(update) = stream.message().await? {
         println!("update: {update:?}");
-        count += 1;
-        if count >= 5 {
-            break;
-        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 
     Ok(())

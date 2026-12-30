@@ -4,7 +4,7 @@ use grpc_ticker::proto::{
     ticker_server::{Ticker, TickerServer},
     SubscribeRequest, Update, WatchRequest,
 };
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
@@ -43,9 +43,18 @@ impl Ticker for MyTicker {
                     timestamp: now_millis(),
                 };
 
-                // Blocks when channel full. Err means client dropped receiver.
-                if tx.send(Ok(update)).await.is_err() {
-                    break;
+                eprintln!("tick {tick} produced");
+                // Never blocks. Full means slow consumer, Closed means client gone.
+                match tx.try_send(Ok(update)) {
+                    Ok(()) => eprintln!("tick {tick} sent"),
+                    Err(TrySendError::Full(_)) => {
+                        eprintln!("tick {tick} FULL, disconnect");
+                        break;
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        eprintln!("tick {tick} closed, client gone");
+                        break;
+                    }
                 }
             }
         });
