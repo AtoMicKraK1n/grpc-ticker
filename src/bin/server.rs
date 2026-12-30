@@ -4,12 +4,13 @@ use grpc_ticker::proto::{
     ticker_server::{Ticker, TickerServer},
     SubscribeRequest, Update, WatchRequest,
 };
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-#[derive(Default)]
-struct MyTicker;
+struct MyTicker {
+    bus: broadcast::Sender<Update>,
+}
 
 #[tonic::async_trait]
 impl Ticker for MyTicker {
@@ -18,48 +19,28 @@ impl Ticker for MyTicker {
 
     async fn watch(
         &self,
-        request: Request<WatchRequest>,
+        _request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        let req = request.into_inner();
-        let interval_ms = if req.interval_ms == 0 {
-            1000
-        } else {
-            req.interval_ms
-        };
-
-        let (tx, rx) = mpsc::channel(8);
+        let mut rx = self.bus.subscribe();
+        let (out_tx, out_rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(interval_ms));
-            let mut tick: u64 = 0;
-
             loop {
-                timer.tick().await;
-                tick += 1;
-
-                let update = Update {
-                    tick,
-                    label: "tick".to_string(),
-                    timestamp: now_millis(),
-                };
-
-                eprintln!("tick {tick} produced");
-                // Never blocks. Full means slow consumer, Closed means client gone.
-                match tx.try_send(Ok(update)) {
-                    Ok(()) => eprintln!("tick {tick} sent"),
-                    Err(TrySendError::Full(_)) => {
-                        eprintln!("tick {tick} FULL, disconnect");
-                        break;
+                match rx.recv().await {
+                    Ok(u) => {
+                        if out_tx.send(Ok(u)).await.is_err() {
+                            break;
+                        }
                     }
-                    Err(TrySendError::Closed(_)) => {
-                        eprintln!("tick {tick} closed, client gone");
-                        break;
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("client lagged, missed {n}");
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
 
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(ReceiverStream::new(out_rx)))
     }
 
     async fn subscribe(
@@ -81,8 +62,24 @@ fn now_millis() -> u64 {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = "127.0.0.1:50051".parse()?;
 
+    let (bus, _) = broadcast::channel(8);
+    let producer_bus = bus.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let mut tick = 0u64;
+        loop {
+            timer.tick().await;
+            tick += 1;
+            let _ = producer_bus.send(Update {
+                tick,
+                label: "tick".to_string(),
+                timestamp: now_millis(),
+            });
+        }
+    });
+
     Server::builder()
-        .add_service(TickerServer::new(MyTicker))
+        .add_service(TickerServer::new(MyTicker { bus }))
         .serve(addr)
         .await?;
 
