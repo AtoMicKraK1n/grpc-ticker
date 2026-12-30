@@ -4,13 +4,12 @@ use grpc_ticker::proto::{
     ticker_server::{Ticker, TickerServer},
     SubscribeRequest, Update, WatchRequest,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-struct MyTicker {
-    bus: broadcast::Sender<Update>,
-}
+#[derive(Default)]
+struct MyTicker;
 
 #[tonic::async_trait]
 impl Ticker for MyTicker {
@@ -19,28 +18,39 @@ impl Ticker for MyTicker {
 
     async fn watch(
         &self,
-        _request: Request<WatchRequest>,
+        request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        let mut rx = self.bus.subscribe();
-        let (out_tx, out_rx) = mpsc::channel(8);
+        let req = request.into_inner();
+        let interval_ms = if req.interval_ms == 0 {
+            1000
+        } else {
+            req.interval_ms
+        };
+
+        let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(interval_ms));
+            let mut tick: u64 = 0;
+
             loop {
-                match rx.recv().await {
-                    Ok(u) => {
-                        if out_tx.send(Ok(u)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        eprintln!("client lagged, missed {n}");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                timer.tick().await;
+                tick += 1;
+
+                let update = Update {
+                    tick,
+                    label: "tick".to_string(),
+                    timestamp: now_millis(),
+                };
+
+                // Blocks when channel full. Err means client dropped receiver.
+                if tx.send(Ok(update)).await.is_err() {
+                    break;
                 }
             }
         });
 
-        Ok(Response::new(ReceiverStream::new(out_rx)))
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn subscribe(
@@ -62,24 +72,8 @@ fn now_millis() -> u64 {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = "127.0.0.1:50051".parse()?;
 
-    let (bus, _) = broadcast::channel(8);
-    let producer_bus = bus.clone();
-    tokio::spawn(async move {
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
-        let mut tick = 0u64;
-        loop {
-            timer.tick().await;
-            tick += 1;
-            let _ = producer_bus.send(Update {
-                tick,
-                label: "tick".to_string(),
-                timestamp: now_millis(),
-            });
-        }
-    });
-
     Server::builder()
-        .add_service(TickerServer::new(MyTicker { bus }))
+        .add_service(TickerServer::new(MyTicker))
         .serve(addr)
         .await?;
 
