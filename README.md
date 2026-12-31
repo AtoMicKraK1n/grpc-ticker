@@ -61,6 +61,18 @@ cargo run --bin client
   `Ok(None)` from `inbound.message()`, breaks, drops `tx`, and the response stream
   ends cleanly. This is different from a dead client: disconnect shows up as a
   `send` error on output, not as a stream end.
+- Half-close and disconnect are different signals. Half-close sends END_STREAM on
+  the request direction only. The client keeps reading responses and the server
+  sees `Ok(None)`. A wrapped `tokio::time::timeout` around the reader confirms the
+  response stream ends instead of hanging.
+- An abrupt exit (`std::process::exit`, Ctrl-C) skips destructors and closes the
+  connection. The server logs `inbound error: ... h2 protocol error ... broken
+  pipe`, or an output `send` error. The exact log can race because `select!` picks
+  whichever branch is ready first; both mean the connection is gone.
+- Client supports `cargo run --bin client disconnect` to exit without half-close.
+- Design choice for the ticker: half-close ends the session. A long-lived
+  bidirectional feed could instead interpret half-close as "no more requests,
+  keep streaming responses". Pick one and state it, because clients depend on it.
 
 ### Policy tradeoff
 

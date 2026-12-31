@@ -93,8 +93,14 @@ impl Ticker for MyTicker {
                                     None => {}
                                 }
                             }
-                            Ok(None) => break, // client half-closed request stream
-                            Err(_) => break,
+                            Ok(None) => {
+                                eprintln!("half-close: client closed request stream");
+                                break;
+                            }
+                            Err(status) => {
+                                eprintln!("inbound error: {status}");
+                                break;
+                            }
                         }
                     }
                     _ = timer.tick() => {
@@ -114,6 +120,7 @@ impl Ticker for MyTicker {
 
                         // Backpressure: waits for room, breaks if client gone.
                         if tx.send(Ok(update)).await.is_err() {
+                            eprintln!("disconnect: response receiver gone");
                             break;
                         }
                     }

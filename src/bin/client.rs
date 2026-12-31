@@ -11,6 +11,8 @@ use tokio_stream::wrappers::ReceiverStream;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = TickerClient::connect("http://127.0.0.1:50051").await?;
 
+    let mode = std::env::args().nth(1).unwrap_or_default();
+
     let (req_tx, req_rx) = mpsc::channel(4);
 
     let response = client.subscribe(ReceiverStream::new(req_rx)).await?;
@@ -37,6 +39,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::time::sleep(Duration::from_secs(2)).await;
 
+    if mode == "disconnect" {
+        eprintln!("disconnect: exiting without half-close");
+        std::process::exit(0);
+    }
+
     // 2. Swap BTC for SOL mid-stream.
     req_tx
         .send(SubscribeRequest {
@@ -62,7 +69,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Half-close request stream. Server sees inbound.message() == Ok(None).
     drop(req_tx);
-    reader.await??;
+
+    match tokio::time::timeout(Duration::from_secs(3), reader).await {
+        Ok(result) => {
+            result??;
+            println!("half-close: response stream ended cleanly");
+        }
+        Err(_) => {
+            println!("half-close TIMEOUT: server kept response stream open");
+        }
+    }
 
     Ok(())
 }
