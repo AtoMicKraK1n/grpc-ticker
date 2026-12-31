@@ -92,6 +92,32 @@ cargo run --bin client
   after a clean stream end.
 - `DROP_AT_TICK=20` simulates a transient server-side drop by ending the stream
   after tick 20. Client reconnects from 20 and receives 21, 22, ... with no gap.
+- HTTP/2 keepalive detects frozen or dead peers that TCP alone leaves open.
+  `SIGSTOP` on the server keeps the socket alive, so without keepalive
+  `stream.message().await` would hang forever. Keepalive sends HTTP/2 PING frames
+  and kills the connection when no ACK arrives within the timeout.
+- Client API: `Endpoint::http2_keep_alive_interval(2s)`,
+  `keep_alive_timeout(1s)`, `keep_alive_while_idle(true)`, and `connect_timeout(2s)`.
+  Server builder API: `http2_keepalive_interval(Some(2s))` and
+  `http2_keepalive_timeout(Some(1s))`. Server names drop the underscore; client
+  names keep it.
+- Detection latency is bounded by interval plus timeout. With 2s + 1s, a frozen
+  server is noticed in at most about 3s. First active-stream error was a broken
+  pipe after h2 tore down the socket; subsequent reconnect attempts reported
+  `KeepAliveTimedOut`. Production values are usually 15-30s; very aggressive PINGs
+  can be rejected by proxies.
+- Server-side keepalive does the same in reverse: it detects frozen or vanished
+  clients and frees their resources.
+- Resuming after `SIGCONT` exposed `tokio::time::interval` default
+  `MissedTickBehavior::Burst`. A 43.5s pause equals about 87 missed 500ms
+  intervals, so catch-up ticks fired at once with the same timestamp. The 64-slot
+  ring kept the newest ticks (86..149) and evicted 64..85. The client, reconnecting
+  after its 5s backoff, requested `from_tick = 63`, logged `GAP: missed 64..=85`,
+  then replayed 86 onward.
+- A real network partition keeps the server producing instead of freezing it, but
+  the ring math is the same: outage longer than 64 ticks (32s) outruns the ring and
+  produces a gap. Mitigations: larger ring, `MissedTickBehavior::Delay` or `Skip`
+  to avoid burst catch-up, faster reconnect, or backfill from history.
 
 ### Policy tradeoff
 

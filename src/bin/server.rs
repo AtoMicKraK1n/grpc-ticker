@@ -217,6 +217,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
 
     Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(2)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(1)))
         .add_service(TickerServer::new(MyTicker { state, drop_at }))
         .serve(addr)
         .await?;

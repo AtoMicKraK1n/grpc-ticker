@@ -1,6 +1,6 @@
-use std::time::Duration;
-
 use grpc_ticker::proto::{WatchRequest, ticker_client::TickerClient};
+use std::time::Duration;
+use tonic::transport::Endpoint;
 
 #[tokio::main]
 async fn main() {
@@ -26,7 +26,15 @@ async fn main() {
 }
 
 async fn run_once(last_tick: &mut u64) -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = TickerClient::connect("http://127.0.0.1:50051").await?;
+    let channel = Endpoint::from_static("http://127.0.0.1:50051")
+        .http2_keep_alive_interval(Duration::from_secs(2))
+        .keep_alive_timeout(Duration::from_secs(1))
+        .keep_alive_while_idle(true)
+        .connect_timeout(Duration::from_secs(2))
+        .connect()
+        .await?;
+
+    let mut client = TickerClient::new(channel);
 
     let response = client
         .watch(WatchRequest {
