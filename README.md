@@ -6,26 +6,49 @@ gRPC client needs.
 
 ## Layout
 
-- `proto/ticker.proto` — `Ticker` service with `Watch` (server streaming) and
-  `Subscribe` (bidirectional, next exercise).
-- `src/lib.rs` — generated proto module shared by both binaries.
-- `src/bin/server.rs` — server and slow-consumer policies.
-- `src/bin/client.rs` — streaming client.
+- `proto/ticker.proto` — `Ticker` service: `Watch` (server streaming with resume)
+  and `Subscribe` (bidirectional filter stream).
+- `src/lib.rs` — generated proto module shared by the binaries.
+- `src/bin/server.rs` — server, shared ticker bus, resume ring, limits.
+- `src/bin/client.rs` — bidirectional client: filters, half-close, disconnect,
+  oversized request hook.
+- `src/bin/reconnect.rs` — `Watch` client: reconnect, backoff, gap detection.
 
 ## Run
 
-Terminal 1:
+Server:
 
 ```bash
 cargo run --bin server
 ```
 
-Server listens on `127.0.0.1:50051`.
+Listens on `127.0.0.1:50051`.
 
-Terminal 2:
+Clients:
 
 ```bash
-cargo run --bin client
+cargo run --bin client              # filters mid-stream, then half-close
+cargo run --bin client disconnect   # exit without half-close
+cargo run --bin reconnect           # Watch with reconnect/resume
+```
+
+Test flags:
+
+```bash
+DROP_AT_TICK=20 cargo run --bin server            # end stream at tick 20
+START_FROM=1 cargo run --bin reconnect            # old resume point, expects GAP
+BIG_REQUEST_BYTES=5000000 cargo run --bin client  # exceed 4 MiB decode limit
+```
+
+Reconnect resume check: run server with `DROP_AT_TICK=20`, then `reconnect`.
+Expect drop at tick 20, reconnect from 20, ticks 21+ with no `GAP`.
+
+Keepalive check:
+
+```bash
+pid=$(pgrep -f 'target/debug/server')
+date +%s.%N; kill -STOP "$pid"   # client logs KeepAliveTimedOut within ~3s
+date +%s.%N; kill -CONT "$pid"
 ```
 
 ### Observations
