@@ -216,6 +216,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    // Keep the default 4 MiB decode limit. Oversized messages fail per RPC.
+    // Raise per service if needed with: .max_decoding_message_size(6 * 1024 * 1024)
     Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(2)))
         .http2_keepalive_timeout(Some(Duration::from_secs(1)))

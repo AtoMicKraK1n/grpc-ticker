@@ -11,6 +11,12 @@ use tokio_stream::wrappers::ReceiverStream;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = TickerClient::connect("http://127.0.0.1:50051").await?;
 
+    // Optional: request_id above the default 4 MiB server decode limit.
+    let big_id = std::env::var("BIG_REQUEST_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+
     let mode = std::env::args().nth(1).unwrap_or_default();
 
     let (req_tx, req_rx) = mpsc::channel(4);
@@ -29,7 +35,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Keep only BTC.
     req_tx
         .send(SubscribeRequest {
-            request_id: "1".into(),
+            request_id: if big_id > 0 {
+                "x".repeat(big_id)
+            } else {
+                "1".into()
+            },
             update_type: Some(UpdateType::ReplaceFilter(Filter {
                 symbols: vec!["BTC".into()],
                 include_snapshot: false,

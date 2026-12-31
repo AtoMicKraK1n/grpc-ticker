@@ -118,6 +118,21 @@ cargo run --bin client
   the ring math is the same: outage longer than 64 ticks (32s) outruns the ring and
   produces a gap. Mitigations: larger ring, `MissedTickBehavior::Delay` or `Skip`
   to avoid burst catch-up, faster reconnect, or backfill from history.
+- Tonic's default decode limit is 4 MiB = 4,194,304 bytes per message. The encode
+  limit defaults to `usize::MAX`. The limit sits on the receiver: server decodes
+  requests, client decodes responses.
+- `BIG_REQUEST_BYTES=5000000 cargo run --bin client` sends a 5,000,000-byte
+  `request_id`. Server logs `code: 'Out of range'` with
+  `Error, decoded message length too large: found N bytes, the limit is: 4194304
+  bytes`. One oversized message fails the whole RPC and kills the stream.
+- Raising the limit is per service: `TickerServer::new(...)` or
+  `TickerClient::new(channel)` then `.max_decoding_message_size(n)`. The other
+  direction can be capped with `.max_encoding_message_size(n)`. Tested raising the
+  server to 6 MiB = 6,291,456 bytes; the 5,000,000-byte request was accepted.
+- Final code keeps the default 4 MiB limit and the `BIG_REQUEST_BYTES` hook for
+  retesting. Raised limits are a deliberate tradeoff: each in-flight message can
+  allocate up to the limit. For Yellowstone, large account payloads arrive as
+  responses, so the client decode limit is the one usually raised.
 
 ### Policy tradeoff
 
