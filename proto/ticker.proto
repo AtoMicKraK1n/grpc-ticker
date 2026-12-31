@@ -10,6 +10,7 @@ service Ticker {
 message WatchRequest {
     uint64 interval_ms = 1;
     Filter filter = 2;
+    uint64 from_tick = 3;
 }
 
 message SubscribeRequest {

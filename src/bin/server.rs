@@ -1,5 +1,6 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,12 +9,20 @@ use grpc_ticker::proto::{
     subscribe_request::UpdateType,
     ticker_server::{Ticker, TickerServer},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, transport::Server};
 
-#[derive(Default)]
-struct MyTicker;
+const RING_CAP: usize = 64;
+
+struct TickerState {
+    ring: Mutex<VecDeque<Update>>,
+    bus: broadcast::Sender<Update>,
+}
+struct MyTicker {
+    state: Arc<TickerState>,
+    drop_at: u64,
+}
 
 #[tonic::async_trait]
 impl Ticker for MyTicker {
@@ -25,31 +34,56 @@ impl Ticker for MyTicker {
         request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let req = request.into_inner();
-        let interval_ms = if req.interval_ms == 0 {
-            1000
-        } else {
-            req.interval_ms
-        };
-
+        let from_tick = req.from_tick;
+        let mut bus_rx = self.state.bus.subscribe();
         let (tx, rx) = mpsc::channel(8);
 
+        // Snapshot ring after subscribing so no live tick falls between.
+        let replay: Vec<Update> = if from_tick > 0 {
+            let ring = self.state.ring.lock().unwrap();
+            ring.iter()
+                .filter(|u| u.tick > from_tick)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let drop_at = self.drop_at;
+
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_millis(interval_ms));
-            let mut tick: u64 = 0;
+            let mut last_sent = from_tick;
+
+            for update in replay {
+                last_sent = update.tick;
+                if tx.send(Ok(update)).await.is_err() {
+                    return;
+                }
+                if drop_at > 0 && last_sent == drop_at {
+                    eprintln!("simulated drop at tick {last_sent}");
+                    return;
+                }
+            }
 
             loop {
-                timer.tick().await;
-                tick += 1;
-
-                let update = Update {
-                    tick,
-                    label: "tick".to_string(),
-                    timestamp: now_millis(),
-                };
-
-                // Blocks when channel full. Err means client dropped receiver.
-                if tx.send(Ok(update)).await.is_err() {
-                    break;
+                match bus_rx.recv().await {
+                    Ok(update) => {
+                        if update.tick <= last_sent {
+                            continue; // already replayed
+                        }
+                        last_sent = update.tick;
+                        if tx.send(Ok(update)).await.is_err() {
+                            break;
+                        }
+                        if drop_at > 0 && last_sent == drop_at {
+                            eprintln!("simulated drop at tick {last_sent}");
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("watch lagged, missed {n}");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -132,6 +166,33 @@ impl Ticker for MyTicker {
     }
 }
 
+fn spawn_producer(state: Arc<TickerState>) {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let labels = ["BTC", "ETH", "SOL"];
+        let mut tick: u64 = 0;
+
+        loop {
+            timer.tick().await;
+            tick += 1;
+            let update = Update {
+                tick,
+                label: labels[(tick as usize - 1) % labels.len()].to_string(),
+                timestamp: now_millis(),
+            };
+
+            {
+                let mut ring = state.ring.lock().unwrap();
+                if ring.len() == RING_CAP {
+                    ring.pop_front();
+                }
+                ring.push_back(update.clone());
+            }
+            let _ = state.bus.send(update);
+        }
+    });
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -143,8 +204,20 @@ fn now_millis() -> u64 {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = "127.0.0.1:50051".parse()?;
 
+    let (bus, _) = broadcast::channel(RING_CAP);
+    let state = Arc::new(TickerState {
+        ring: Mutex::new(VecDeque::with_capacity(RING_CAP)),
+        bus,
+    });
+    spawn_producer(state.clone());
+
+    let drop_at = std::env::var("DROP_AT_TICK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
     Server::builder()
-        .add_service(TickerServer::new(MyTicker))
+        .add_service(TickerServer::new(MyTicker { state, drop_at }))
         .serve(addr)
         .await?;
 

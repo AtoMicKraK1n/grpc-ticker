@@ -73,6 +73,25 @@ cargo run --bin client
 - Design choice for the ticker: half-close ends the session. A long-lived
   bidirectional feed could instead interpret half-close as "no more requests,
   keep streaming responses". Pick one and state it, because clients depend on it.
+- Reconnect with resume uses `from_tick` on `WatchRequest`. Semantics: replay
+  ticks strictly greater than `from_tick`. `from_tick = 0` means live only, so a
+  fresh client does not receive the existing ring.
+- The server keeps shared state: a `VecDeque` ring of the last 64 updates plus a
+  broadcast bus, fed by one global 500ms producer. A connection subscribes to the
+  bus first, then snapshots the ring for replay, then skips live ticks already
+  replayed with `tick <= last_sent`. Subscribe to bus before snapshot, or a tick
+  can fall between replay and live.
+- The ring only covers 64 ticks. A resume point older than the ring cannot be
+  fully replayed; the server sends what it still has. With the server near tick
+  200, `START_FROM=1` produced `GAP: missed 2..=145` and replayed from tick 146.
+  This is expected, not a bug. Beyond the ring window you need history storage or
+  backfill, the same limit as a short `from_slot` buffer.
+- The client detects gaps with `update.tick > last_tick + 1` and logs
+  `GAP: missed A..=B`. On drop it reconnects with `from_tick = last_tick`.
+  Backoff starts at 200ms, doubles per failed attempt, caps at 5s, and resets
+  after a clean stream end.
+- `DROP_AT_TICK=20` simulates a transient server-side drop by ending the stream
+  after tick 20. Client reconnects from 20 and receives 21, 22, ... with no gap.
 
 ### Policy tradeoff
 
