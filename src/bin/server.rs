@@ -1,12 +1,16 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use grpc_ticker::proto::{
-    ticker_server::{Ticker, TickerServer},
     SubscribeRequest, Update, WatchRequest,
+    subscribe_request::UpdateType,
+    ticker_server::{Ticker, TickerServer},
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{transport::Server, Request, Response, Status};
+use tonic::{Request, Response, Status, transport::Server};
 
 #[derive(Default)]
 struct MyTicker;
@@ -55,9 +59,69 @@ impl Ticker for MyTicker {
 
     async fn subscribe(
         &self,
-        _request: Request<tonic::Streaming<SubscribeRequest>>,
+        request: Request<tonic::Streaming<SubscribeRequest>>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        Err(Status::unimplemented("exercise 3: bidirectional subscribe"))
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(8);
+
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let mut symbols: HashSet<String> = HashSet::new();
+        let labels = ["BTC", "ETH", "SOL"];
+
+        tokio::spawn(async move {
+            let mut tick: u64 = 0;
+
+            loop {
+                tokio::select! {
+                    msg = inbound.message() => {
+                        match msg {
+                            Ok(Some(req)) => {
+                                let _request_id = req.request_id;
+                                match req.update_type {
+                                    Some(UpdateType::ReplaceFilter(filter)) => {
+                                        symbols = filter.symbols.into_iter().collect();
+                                    }
+                                    Some(UpdateType::PatchFilter(patch)) => {
+                                        for symbol in patch.add_symbols {
+                                            symbols.insert(symbol);
+                                        }
+                                        for symbol in patch.remove_symbols {
+                                            symbols.remove(&symbol);
+                                        }
+                                    }
+                                    Some(UpdateType::ClearAll(_)) => symbols.clear(),
+                                    None => {}
+                                }
+                            }
+                            Ok(None) => break, // client half-closed request stream
+                            Err(_) => break,
+                        }
+                    }
+                    _ = timer.tick() => {
+                        tick += 1;
+                        let label = labels[(tick as usize - 1) % labels.len()].to_string();
+
+                        // Empty filter means all labels pass.
+                        if !symbols.is_empty() && !symbols.contains(&label) {
+                            continue;
+                        }
+
+                        let update = Update {
+                            tick,
+                            label,
+                            timestamp: now_millis(),
+                        };
+
+                        // Backpressure: waits for room, breaks if client gone.
+                        if tx.send(Ok(update)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 

@@ -28,25 +28,6 @@ Terminal 2:
 cargo run --bin client
 ```
 
-## Exercise 1 — server streaming with a bounded channel
-
-`Watch` creates a bounded `tokio::sync::mpsc::channel(8)`, spawns a producer task
-that ticks every `interval_ms`, and returns `ReceiverStream::new(rx)` as the gRPC
-response stream. The client reads with `stream.message().await`.
-
-Client disconnect is detected when the producer's `send` returns `Err` because the
-receiver was dropped.
-
-## Exercise 2 — slow consumer policies
-
-Test setup: client sleeps 2s between reads while the server produces ticks faster.
-
-| Policy | Producer | Slow consumer | Others |
-| --- | --- | --- | --- |
-| Blocking `send().await` (default) | Stalls when the 8-slot channel is full; tick rate follows the consumer | Receives every update, just later | Backpressure propagates to whatever shares the producer |
-| `try_send` + disconnect | Never blocks; keeps tick cadence | On `TrySendError::Full` the server breaks and drops `tx`, ending the stream | Per-connection, so other streams are unaffected |
-| Shared `broadcast` | Never blocks; drops oldest when ring is full | Receives `RecvError::Lagged(n)`, learns how many updates it missed, skips them | Fast subscribers are unaffected; one slow subscriber cannot stall them |
-
 ### Observations
 
 - With blocking `send`, the 2s client sleep slowed the producer's tick rate. That
@@ -61,6 +42,25 @@ Test setup: client sleeps 2s between reads while the server produces ticks faste
 - With shared `broadcast`, the producer tick continued at 500ms. The slow client
   logged `client lagged, missed n`; a fast client kept receiving every tick. The
   broadcast experiment uses a global 500ms producer and ignores `interval_ms`.
+- Bidirectional streaming needs two concurrent jobs on each side. The server uses
+  `tokio::select!` over `inbound.message()` and `timer.tick()`. The client spawns a
+  reader task for response messages while the main task sends filter updates. If
+  the client reads and writes in one sequential loop, it cannot change filters
+  mid-stream.
+- The client request stream is built from `tokio::sync::mpsc` plus
+  `ReceiverStream` and passed to `client.subscribe(ReceiverStream::new(req_rx))`.
+  Filter updates sent through `req_tx` are applied by the server on the next tick.
+- `tokio::select!` cancels the losing branch for that loop iteration. Tonic's
+  `Streaming::message()` polls the stream with `poll_fn` over `poll_next`, so
+  dropping the pending message future while the timer wins is cancel-safe.
+- `ReplaceFilter`, `PatchFilter`, and `ClearAll` change the active symbol set
+  mid-stream. Observed output follows the change: BTC-only, then SOL-only after the
+  patch, then all labels after clear. Empty filter means all labels pass;
+  `include_snapshot` is currently ignored.
+- Dropping `req_tx` half-closes the request stream. The server gets
+  `Ok(None)` from `inbound.message()`, breaks, drops `tx`, and the response stream
+  ends cleanly. This is different from a dead client: disconnect shows up as a
+  `send` error on output, not as a stream end.
 
 ### Policy tradeoff
 
@@ -68,16 +68,3 @@ Blocking `send` protects data and memory but couples producer speed to consumers
 `try_send` protects producer cadence but sacrifices slow consumers. `broadcast`
 models fan-out to many subscribers and makes lag explicit, at the cost of dropping
 old updates. These are the same choices a streaming proxy makes.
-
-## Commit history
-
-- `4900975` feat: server streaming ticker watch (blocking send baseline)
-- `75ad53c` feat(ticker): disconnect slow consumer on full queue (`try_send`)
-- `3b3724d` feat(ticker): fan out ticks with broadcast lag reporting
-- `0def45d` refactor(ticker): restore blocking send as default
-
-## Next
-
-Exercise 3: bidirectional `Subscribe`. Client sends filter updates mid-stream;
-server uses `tokio::select!` over inbound messages and its ticker. Client must
-drive the request stream and read responses concurrently.
